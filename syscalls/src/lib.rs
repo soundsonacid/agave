@@ -352,6 +352,10 @@ pub fn create_program_runtime_environment(
         enabled_sbpf_versions: min_sbpf_version..=max_sbpf_version,
         optimize_rodata: false,
         aligned_memory_mapping: !feature_set.virtual_address_space_adjustments,
+        // svm-vec 512-bit vector ops (CALL_IMM src=2), on for the vec-bench worktree unless
+        // SVM_VEC_DISABLE_VECTOR_OPS is set (used to test the gate); only takes effect for SBPF
+        // versions with static syscalls (v3+).
+        enable_vector_ops: std::env::var_os("SVM_VEC_DISABLE_VECTOR_OPS").is_none(),
         // Warning, do not use `Config::default()` so that configuration here is explicit.
     };
 

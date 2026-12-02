@@ -323,6 +323,7 @@ pub fn create_custom_loader() -> ProgramRuntimeEnvironment {
         enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V3,
         optimize_rodata: false,
         aligned_memory_mapping: false,
+        enable_vector_ops: false,
     };
 
     // These functions are system calls the compile contract calls during execution, so they
