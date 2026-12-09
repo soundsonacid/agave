@@ -10446,7 +10446,7 @@ checksum = "dcf09694a0fc14e5ffb18f9b7b7c0f15ecb6eac5b5610bf76a1853459d19daf9"
 [[package]]
 name = "solana-sbpf"
 version = "0.22.0"
-source = "git+https://github.com/soundsonacid/sbpf?branch=main#ee50b1e5dbe37783573bb59af83607347875344a"
+source = "git+https://github.com/soundsonacid/sbpf?rev=ee50b1e5dbe37783573bb59af83607347875344a#ee50b1e5dbe37783573bb59af83607347875344a"
 dependencies = [
  "byteorder",
  "combine 3.8.1",
