@@ -91,6 +91,8 @@ struct ProgramAbStats {
     all_arms: [TierBucket; 3],
     /// Totals by actual executed tier when A/B is off (or overall diagnostics).
     by_actual: [TierBucket; 6],
+    /// Number of distinct discriminators tracked in `Aggregator::discs` for this program.
+    discs_tracked: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -232,16 +234,28 @@ impl Aggregator {
                     if arm == 2 && ev.actual_tier == TIER_T2_PEREGRINE {
                         p.t2_pure_hits.add(ev.cu, ev.self_ns);
                     }
-                    if self.discs.len() < 8192 {
-                        let dk = ProgDiscKey {
-                            program_id: ev.program_id,
-                            disc8: ev.disc8,
-                            disc_len: ev.disc_len,
-                        };
-                        let d = self.discs.entry(dk).or_default();
+                    let dk = ProgDiscKey {
+                        program_id: ev.program_id,
+                        disc8: ev.disc8,
+                        disc_len: ev.disc_len,
+                    };
+                    // Always record existing keys and actual T2 hits; cap speculative non-hit keys
+                    // per program so dynamic-payload programs (e.g. Memo) cannot exhaust the map.
+                    if let Some(d) = self.discs.get_mut(&dk) {
                         d.arms[arm].add(ev.cu, ev.self_ns);
                         if arm == 2 && ev.actual_tier == TIER_T2_PEREGRINE {
                             d.t2_hits += 1;
+                        }
+                    } else if (arm == 2 && ev.actual_tier == TIER_T2_PEREGRINE)
+                        || p.discs_tracked < 32
+                    {
+                        if self.discs.len() < 16384 {
+                            p.discs_tracked += 1;
+                            let d = self.discs.entry(dk).or_default();
+                            d.arms[arm].add(ev.cu, ev.self_ns);
+                            if arm == 2 && ev.actual_tier == TIER_T2_PEREGRINE {
+                                d.t2_hits += 1;
+                            }
                         }
                     }
                 }
@@ -439,11 +453,23 @@ impl Aggregator {
             let short = &pk_s[..pk_s.len().min(12)];
             let t0 = &st.t1_ready_arms[0];
             let t1 = &st.t1_ready_arms[1];
-            let t2 = &st.t1_ready_arms[2];
-            let calls = t0.calls + t1.calls + t2.calls;
+            let calls = t0.calls + t1.calls + st.t1_ready_arms[2].calls;
             let sp_10 = speedup(t0, t1);
-            let sp_20 = speedup(t0, t2);
-            let sp_21 = speedup(t1, t2);
+            // When T2 specs are compiled, compare T2 against T0/T1 strictly on the post-T2
+            // window (`t2_ready_arms`) so T2 ratios are not diluted by pre-T2 warmup calls.
+            let (t2_show, sp_20, sp_21) = if st.t2_ready_arms[2].calls >= 16 {
+                (
+                    &st.t2_ready_arms[2],
+                    speedup(&st.t2_ready_arms[0], &st.t2_ready_arms[2]),
+                    speedup(&st.t2_ready_arms[1], &st.t2_ready_arms[2]),
+                )
+            } else {
+                (
+                    &st.t1_ready_arms[2],
+                    speedup(t0, &st.t1_ready_arms[2]),
+                    speedup(t1, &st.t1_ready_arms[2]),
+                )
+            };
             let hit_pct = if st.t2_ready_arms[2].calls > 0 {
                 100.0 * st.t2_pure_hits.calls as f64 / st.t2_ready_arms[2].calls as f64
             } else {
@@ -458,7 +484,7 @@ impl Aggregator {
                 t0.ns_per_1k_cu(),
                 t1.ns_per_1k_cu(),
                 sp_10,
-                t2.ns_per_1k_cu(),
+                t2_show.ns_per_1k_cu(),
                 sp_20,
                 sp_21,
                 hit_pct,
@@ -467,7 +493,7 @@ impl Aggregator {
                 program_id: pk_s,
                 t0: *t0,
                 t1: *t1,
-                t2: *t2,
+                t2: *t2_show,
                 t2_pure_hits: st.t2_pure_hits,
                 t1_vs_t0: sp_10,
                 t2_vs_t0: sp_20,
