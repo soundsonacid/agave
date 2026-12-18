@@ -448,7 +448,7 @@ impl Aggregator {
         progs.sort_by(|a, b| b.2.cmp(&a.2));
 
         let mut json_progs = Vec::new();
-        for (pk, st, total_cu) in progs.iter().take(35) {
+        for (rank, (pk, st, total_cu)) in progs.iter().take(100).enumerate() {
             let pk_s = pk.to_string();
             let short = &pk_s[..pk_s.len().min(12)];
             let t0 = &st.t1_ready_arms[0];
@@ -475,20 +475,22 @@ impl Aggregator {
             } else {
                 0.0
             };
-            let _ = writeln!(
-                txt,
-                "{:<14} {:>8} {:>8.1} {:>9.1} {:>9.1} {:>6.2}x {:>9.1} {:>6.2}x {:>6.2}x {:>6.1}%",
-                short,
-                calls,
-                *total_cu as f64 / 1e6,
-                t0.ns_per_1k_cu(),
-                t1.ns_per_1k_cu(),
-                sp_10,
-                t2_show.ns_per_1k_cu(),
-                sp_20,
-                sp_21,
-                hit_pct,
-            );
+            if rank < 35 {
+                let _ = writeln!(
+                    txt,
+                    "{:<14} {:>8} {:>8.1} {:>9.1} {:>9.1} {:>6.2}x {:>9.1} {:>6.2}x {:>6.2}x {:>6.1}%",
+                    short,
+                    calls,
+                    *total_cu as f64 / 1e6,
+                    t0.ns_per_1k_cu(),
+                    t1.ns_per_1k_cu(),
+                    sp_10,
+                    t2_show.ns_per_1k_cu(),
+                    sp_20,
+                    sp_21,
+                    hit_pct,
+                );
+            }
             json_progs.push(JsonProgRow {
                 program_id: pk_s,
                 t0: *t0,
@@ -502,7 +504,7 @@ impl Aggregator {
             });
         }
 
-        // Top 25 Matched (Program, Disc8) Peregrine-Specialized Discriminators
+        // Top Matched (Program, Disc8) Peregrine-Specialized Discriminators
         let mut matched_discs: Vec<(&ProgDiscKey, &DiscAbStats, u64)> = self
             .discs
             .iter()
@@ -516,6 +518,7 @@ impl Aggregator {
             })
             .collect();
         matched_discs.sort_by(|a, b| b.2.cmp(&a.2));
+        let mut json_discs = Vec::new();
         if !matched_discs.is_empty() {
             let _ = writeln!(
                 txt,
@@ -530,27 +533,43 @@ impl Aggregator {
                 "{:<12} {:<16} {:>7} {:>8} {:>9} {:>9} {:>7} {:>9} {:>7} {:>7}",
                 "PROGRAM", "DISC8", "T2HITS", "M_CU", "T0 ns/kCU", "T1 ns/kCU", "T1/T0", "T2 ns/kCU", "T2/T0", "T2/T1"
             );
-            for (k, d, cu) in matched_discs.iter().take(25) {
+            for (rank, (k, d, cu)) in matched_discs.iter().take(60).enumerate() {
                 let pk_s = k.program_id.to_string();
                 let short = &pk_s[..pk_s.len().min(10)];
                 let mut hex = String::with_capacity(16);
                 for b in &k.disc8[..k.disc_len as usize] {
                     let _ = write!(hex, "{:02x}", b);
                 }
-                let _ = writeln!(
-                    txt,
-                    "{:<12} {:<16} {:>7} {:>8.1} {:>9.1} {:>9.1} {:>6.2}x {:>9.1} {:>6.2}x {:>6.2}x",
-                    short,
-                    hex,
-                    d.t2_hits,
-                    *cu as f64 / 1e6,
-                    d.arms[0].ns_per_1k_cu(),
-                    d.arms[1].ns_per_1k_cu(),
-                    speedup(&d.arms[0], &d.arms[1]),
-                    d.arms[2].ns_per_1k_cu(),
-                    speedup(&d.arms[0], &d.arms[2]),
-                    speedup(&d.arms[1], &d.arms[2]),
-                );
+                let s10 = speedup(&d.arms[0], &d.arms[1]);
+                let s20 = speedup(&d.arms[0], &d.arms[2]);
+                let s21 = speedup(&d.arms[1], &d.arms[2]);
+                if rank < 25 {
+                    let _ = writeln!(
+                        txt,
+                        "{:<12} {:<16} {:>7} {:>8.1} {:>9.1} {:>9.1} {:>6.2}x {:>9.1} {:>6.2}x {:>6.2}x",
+                        short,
+                        hex,
+                        d.t2_hits,
+                        *cu as f64 / 1e6,
+                        d.arms[0].ns_per_1k_cu(),
+                        d.arms[1].ns_per_1k_cu(),
+                        s10,
+                        d.arms[2].ns_per_1k_cu(),
+                        s20,
+                        s21,
+                    );
+                }
+                json_discs.push(JsonDiscRow {
+                    program_id: pk_s,
+                    disc_hex: hex,
+                    t2_hits: d.t2_hits,
+                    t0: d.arms[0],
+                    t1: d.arms[1],
+                    t2: d.arms[2],
+                    t1_vs_t0: s10,
+                    t2_vs_t0: s20,
+                    t2_vs_t1: s21,
+                });
             }
         }
         let _ = writeln!(
@@ -568,16 +587,33 @@ impl Aggregator {
             elapsed_secs: elapsed_s,
             unix_ts,
             total_events: self.total_events,
+            programs_seen: self.programs.len(),
+            dropped_batches: DROPPED_BATCHES.load(Ordering::Relaxed),
             pgo_samples: self.pgo_samples,
+            ab_mode: format!("{:?}", cfg.ab_mode),
+            ab_window_secs: cfg.ab_window_secs,
+            compile_threads: cfg.compile_threads,
+            max_t1: cfg.max_t1_programs,
             t1_ready: pool.t1_ready,
+            t1_compiling: pool.t1_compiling,
+            t1_queued: pool.t1_queued,
             t1_failed: pool.t1_failed,
+            t1_avg_ms,
             t2_ready: pool.t2_ready,
+            t2_compiling: pool.t2_compiling,
+            t2_queued: pool.t2_queued,
             t2_failed: pool.t2_failed,
+            t2_avg_ms,
+            actual_t0_parrot: by_actual[0],
+            actual_t0_legacy: by_actual[1],
+            actual_t1_condor: by_actual[2],
+            actual_t2_peregrine: by_actual[3],
             whole,
             promoted_t1,
             promoted_t2,
             promoted_t2_hits,
             programs: json_progs,
+            matched_discs: json_discs,
         };
         if let Ok(json_s) = serde_json::to_string_pretty(&json_report) {
             let j_tmp = out_dir.join("report_latest.json.tmp");
@@ -603,20 +639,50 @@ struct JsonProgRow {
 }
 
 #[derive(Serialize)]
+struct JsonDiscRow {
+    program_id: String,
+    disc_hex: String,
+    t2_hits: u64,
+    t0: TierBucket,
+    t1: TierBucket,
+    t2: TierBucket,
+    t1_vs_t0: f64,
+    t2_vs_t0: f64,
+    t2_vs_t1: f64,
+}
+
+#[derive(Serialize)]
 struct JsonReport {
     elapsed_secs: f64,
     unix_ts: u64,
     total_events: u64,
+    programs_seen: usize,
+    dropped_batches: u64,
     pgo_samples: u64,
+    ab_mode: String,
+    ab_window_secs: u64,
+    compile_threads: usize,
+    max_t1: usize,
     t1_ready: u64,
+    t1_compiling: u64,
+    t1_queued: u64,
     t1_failed: u64,
+    t1_avg_ms: f64,
     t2_ready: u64,
+    t2_compiling: u64,
+    t2_queued: u64,
     t2_failed: u64,
+    t2_avg_ms: f64,
+    actual_t0_parrot: TierBucket,
+    actual_t0_legacy: TierBucket,
+    actual_t1_condor: TierBucket,
+    actual_t2_peregrine: TierBucket,
     whole: [TierBucket; 3],
     promoted_t1: [TierBucket; 3],
     promoted_t2: [TierBucket; 3],
     promoted_t2_hits: TierBucket,
     programs: Vec<JsonProgRow>,
+    matched_discs: Vec<JsonDiscRow>,
 }
 
 fn aggregator_loop(rx: mpsc::Receiver<Vec<SampleEvent>>, out_dir: PathBuf, flush_interval: Duration) {
