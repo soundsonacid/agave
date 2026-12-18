@@ -255,6 +255,13 @@ pub fn execute<'a, 'b: 'a>(
     )?;
     serialize_time.stop();
 
+    let condor_pre = crate::condor_tracer::capture_pre_exec(
+        transaction_context,
+        &instruction_context,
+        program_id,
+        executable.get_sbpf_version(),
+    );
+
     let instruction_data_len = instruction_context.get_instruction_data().len();
     let number_of_instruction_accounts = instruction_context.get_number_of_instruction_accounts();
 
@@ -303,6 +310,11 @@ pub fn execute<'a, 'b: 'a>(
         // memory.
         set_memory_context(regions, accounts_metadata, invoke_context, executable)?
     };
+
+    let condor_cu;
+    let condor_exec_ns;
+    let condor_total_exec_ns;
+    let condor_mode;
 
     let execution_result = {
         let mut execution_mode = if parrot_interpreter_enabled() {
@@ -368,6 +380,8 @@ pub fn execute<'a, 'b: 'a>(
             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
         let (compute_units_consumed, result) =
             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
+        #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+        let aviary_info = solana_sbpf::aviary::take_last_exec_info();
         let register_trace = std::mem::take(&mut vm.register_trace);
         MEMORY_POOL.with_borrow_mut(|memory_pool| {
             memory_pool.put_stack(stack);
@@ -397,6 +411,29 @@ pub fn execute<'a, 'b: 'a>(
             }
             ExecutionMode::Jit => cache_entry.stats.jit_executed(this_call_us),
             ExecutionMode::PreferJit => { /* not actually executed? */ }
+        }
+        condor_cu = compute_units_consumed;
+        condor_exec_ns = this_call_ns;
+        condor_total_exec_ns = total_execute_ns;
+        condor_mode = execution_mode;
+
+        #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+        if crate::aviary_ab::is_enabled() {
+            let ic = invoke_context
+                .transaction_context
+                .get_current_instruction_context()
+                .ok();
+            let ix_data = ic
+                .as_ref()
+                .map(|ic| ic.get_instruction_data())
+                .unwrap_or(&[]);
+            crate::aviary_ab::record(
+                program_id,
+                ix_data,
+                aviary_info,
+                compute_units_consumed,
+                this_call_ns,
+            );
         }
 
         ic_logger_msg!(
@@ -519,6 +556,24 @@ pub fn execute<'a, 'b: 'a>(
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)
     });
     deserialize_time.stop();
+
+    if let Some(pre) = condor_pre {
+        let ic = invoke_context
+            .transaction_context
+            .get_current_instruction_context()
+            .ok();
+        crate::condor_tracer::record_post_exec(
+            pre,
+            ic.as_ref(),
+            condor_cu,
+            condor_exec_ns,
+            condor_total_exec_ns,
+            serialize_time.as_ns(),
+            deserialize_time.as_ns(),
+            execute_or_deserialize_result.is_ok(),
+            condor_mode,
+        );
+    }
 
     // Update the timings
     invoke_context.timings.serialize_us += serialize_time.as_us();

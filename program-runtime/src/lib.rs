@@ -8,6 +8,8 @@ pub mod cpi;
 pub mod deploy;
 pub mod execution_budget;
 pub mod invoke_context;
+pub mod aviary_ab;
+pub mod condor_tracer;
 pub mod mem_pool;
 pub mod memory;
 pub mod memory_context;

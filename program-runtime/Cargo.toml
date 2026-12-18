@@ -39,11 +39,14 @@ shuttle-test = [
 svm-internal = ["dep:qualifier_attr"]
 
 [dependencies]
+ahash = { workspace = true }
 base64 = { workspace = true }
 itertools = { workspace = true }
 log = { workspace = true }
 qualifier_attr = { workspace = true, optional = true }
 rand = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 shuttle = { workspace = true, optional = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-account-info = { workspace = true }
