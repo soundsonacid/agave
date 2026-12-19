@@ -9539,6 +9539,7 @@ dependencies = [
  "base64 0.23.1",
  "itertools 0.15.0",
  "k256",
+ "libc",
  "log",
  "openssl",
  "qualifier_attr",

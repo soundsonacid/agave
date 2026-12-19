@@ -378,8 +378,12 @@ pub fn execute<'a, 'b: 'a>(
 
         let mut call_frames =
             MEMORY_POOL.with_borrow_mut(|memory_pool| memory_pool.get_call_frames());
+        #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+        let pmu_tok = crate::aviary_ab::pmu_enter();
         let (compute_units_consumed, result) =
             vm.execute_program(executable, &mut execution_mode, &mut call_frames);
+        #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+        let (pmu_mode, pmu_vals) = crate::aviary_ab::pmu_exit(pmu_tok);
         #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
         let aviary_info = solana_sbpf::aviary::take_last_exec_info();
         let register_trace = std::mem::take(&mut vm.register_trace);
@@ -433,6 +437,8 @@ pub fn execute<'a, 'b: 'a>(
                 aviary_info,
                 compute_units_consumed,
                 this_call_ns,
+                pmu_mode,
+                pmu_vals,
             );
         }
 

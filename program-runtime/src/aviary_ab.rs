@@ -26,7 +26,7 @@ use {
         path::PathBuf,
         sync::{
             OnceLock,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicU8, AtomicU64, Ordering},
             mpsc::{self, SyncSender, TrySendError},
         },
         thread,
@@ -36,6 +36,217 @@ use {
 
 const LOCAL_FLUSH_THRESHOLD: usize = 1024;
 const CHANNEL_CAPACITY: usize = 512;
+
+pub const PMU_OFF: u8 = 0;
+pub const PMU_CORE: u8 = 1;
+pub const PMU_MEM: u8 = 2;
+
+static PMU_MODE: AtomicU8 = AtomicU8::new(PMU_OFF);
+
+#[repr(C)]
+struct PerfEventAttr {
+    type_: u32,
+    size: u32,
+    config: u64,
+    sample_period: u64,
+    sample_type: u64,
+    read_format: u64,
+    flags: u64,
+    wakeup_events: u32,
+    bp_type: u32,
+    config1: u64,
+    config2: u64,
+    branch_sample_type: u64,
+    sample_regs_user: u64,
+    sample_stack_user: u32,
+    clockid: i32,
+    sample_regs_intr: u64,
+    aux_watermark: u32,
+    sample_max_stack: u16,
+    reserved_2: u16,
+    aux_sample_size: u32,
+    reserved_3: u32,
+    sig_data: u64,
+    config3: u64,
+}
+
+fn open_pmu_group(mode: u8) -> [i32; 5] {
+    // 5 simultaneous counters = 0% multiplexing on AMD Zen 5 even with nmi_watchdog=1.
+    // PERF_TYPE_HARDWARE = 0, PERF_TYPE_HW_CACHE = 3.
+    const PERF_TYPE_HARDWARE: u32 = 0;
+    const PERF_TYPE_HW_CACHE: u32 = 3;
+    const PERF_FORMAT_GROUP: u64 = 1 << 3;
+    // exclude_kernel (bit 5) | exclude_hv (bit 6) -> pure user-space VM execution counts!
+    const FLAGS_USER_ONLY: u64 = (1 << 5) | (1 << 6);
+
+    let specs: [(u32, u64); 5] = match mode {
+        PMU_CORE => [
+            (PERF_TYPE_HARDWARE, 0),          // cycles:u
+            (PERF_TYPE_HARDWARE, 1),          // instructions:u
+            (PERF_TYPE_HARDWARE, 4),          // branches:u
+            (PERF_TYPE_HARDWARE, 5),          // branch-misses:u
+            (PERF_TYPE_HW_CACHE, 0x0001_0001), // L1I | READ | MISS
+        ],
+        PMU_MEM => [
+            (PERF_TYPE_HARDWARE, 0),          // cycles:u
+            (PERF_TYPE_HARDWARE, 1),          // instructions:u
+            (PERF_TYPE_HW_CACHE, 0x0001_0000), // L1D | READ | MISS
+            (PERF_TYPE_HW_CACHE, 0x0001_0004), // iTLB | READ | MISS
+            (PERF_TYPE_HW_CACHE, 0x0001_0003), // dTLB | READ | MISS
+        ],
+        _ => return [-1; 5],
+    };
+
+    let mut fds = [-1i32; 5];
+    for (i, &(ty, cfg)) in specs.iter().enumerate() {
+        let mut attr: PerfEventAttr = unsafe { std::mem::zeroed() };
+        attr.type_ = ty;
+        attr.size = std::mem::size_of::<PerfEventAttr>() as u32;
+        attr.config = cfg;
+        attr.read_format = if i == 0 { PERF_FORMAT_GROUP } else { 0 };
+        attr.flags = FLAGS_USER_ONLY;
+        let group_fd = if i == 0 { -1 } else { fds[0] };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_perf_event_open,
+                &attr as *const PerfEventAttr,
+                0i32,  // current thread
+                -1i32, // any CPU
+                group_fd,
+                0usize,
+            ) as i32
+        };
+        if fd < 0 {
+            for &prev in &fds[..i] {
+                if prev >= 0 {
+                    unsafe { libc::close(prev) };
+                }
+            }
+            return [-1; 5];
+        }
+        fds[i] = fd;
+    }
+    fds
+}
+
+struct TlPmu {
+    mode: u8,
+    fds: [i32; 5],
+    nest_stack: Vec<[u64; 5]>,
+}
+
+impl TlPmu {
+    const fn new() -> Self {
+        Self {
+            mode: PMU_OFF,
+            fds: [-1; 5],
+            nest_stack: Vec::new(),
+        }
+    }
+
+    fn close_all(&mut self) {
+        for fd in &mut self.fds {
+            if *fd >= 0 {
+                unsafe { libc::close(*fd) };
+                *fd = -1;
+            }
+        }
+    }
+
+    fn ensure_mode(&mut self, desired: u8) -> bool {
+        if self.mode != desired {
+            self.close_all();
+            self.nest_stack.clear();
+            self.mode = desired;
+            if desired != PMU_OFF {
+                self.fds = open_pmu_group(desired);
+            }
+        }
+        self.fds[0] >= 0
+    }
+
+    #[inline(always)]
+    fn read_now(&self) -> Option<[u64; 5]> {
+        if self.fds[0] < 0 {
+            return None;
+        }
+        let mut buf = [0u64; 6];
+        let n = unsafe {
+            libc::read(
+                self.fds[0],
+                buf.as_mut_ptr() as *mut libc::c_void,
+                std::mem::size_of_val(&buf),
+            )
+        };
+        if n == (std::mem::size_of_val(&buf) as isize) && buf[0] == 5 {
+            Some([buf[1], buf[2], buf[3], buf[4], buf[5]])
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for TlPmu {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+thread_local! {
+    static TL_PMU: RefCell<TlPmu> = const { RefCell::new(TlPmu::new()) };
+}
+
+#[inline(always)]
+pub fn pmu_enter() -> Option<(u8, [u64; 5])> {
+    let mode = PMU_MODE.load(Ordering::Relaxed);
+    if mode == PMU_OFF {
+        return None;
+    }
+    TL_PMU.with(|cell| {
+        let mut pmu = cell.borrow_mut();
+        if !pmu.ensure_mode(mode) {
+            return None;
+        }
+        let start = pmu.read_now()?;
+        pmu.nest_stack.push([0u64; 5]);
+        Some((mode, start))
+    })
+}
+
+#[inline(always)]
+pub fn pmu_exit(token: Option<(u8, [u64; 5])>) -> (u8, [u64; 5]) {
+    let Some((mode, start)) = token else {
+        return (PMU_OFF, [0u64; 5]);
+    };
+    TL_PMU.with(|cell| {
+        let mut pmu = cell.borrow_mut();
+        let Some(end) = pmu.read_now() else {
+            let _ = pmu.nest_stack.pop();
+            return (PMU_OFF, [0u64; 5]);
+        };
+        let nested = pmu.nest_stack.pop().unwrap_or([0u64; 5]);
+        let mut total = [0u64; 5];
+        let mut self_vals = [0u64; 5];
+        for i in 0..5 {
+            total[i] = end[i].saturating_sub(start[i]);
+            self_vals[i] = total[i].saturating_sub(nested[i]);
+        }
+        if let Some(parent) = pmu.nest_stack.last_mut() {
+            for i in 0..5 {
+                parent[i] = parent[i].saturating_add(total[i]);
+            }
+        }
+        (mode, self_vals)
+    })
+}
+
+fn parse_pmu_mode_str(s: &str) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "core" | "1" => PMU_CORE,
+        "mem" | "2" => PMU_MEM,
+        _ => PMU_OFF,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SampleEvent {
@@ -48,6 +259,8 @@ struct SampleEvent {
     t2_ready: bool,
     cu: u64,
     self_ns: u64,
+    pmu_mode: u8,
+    pmu: [u64; 5],
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -133,6 +346,12 @@ fn init_runtime() -> Option<AbRuntime> {
         .unwrap_or(15)
         .max(2);
 
+    if let Ok(pmu_env) = std::env::var("AVIARY_PMU") {
+        let m = parse_pmu_mode_str(&pmu_env);
+        PMU_MODE.store(m, Ordering::Relaxed);
+        eprintln!("[AVIARY-AB] initial AVIARY_PMU={} (mode={})", pmu_env, m);
+    }
+
     let (tx, rx) = mpsc::sync_channel::<Vec<SampleEvent>>(CHANNEL_CAPACITY);
     let _ = thread::Builder::new()
         .name("aviary-ab-agg".to_string())
@@ -161,6 +380,8 @@ pub fn record(
     info: AviaryExecInfo,
     cu: u64,
     self_ns: u64,
+    pmu_mode: u8,
+    pmu: [u64; 5],
 ) {
     let Some(rt) = AB_RUNTIME.get_or_init(init_runtime).as_ref() else {
         return;
@@ -180,6 +401,8 @@ pub fn record(
         t2_ready: info.t2_ready,
         cu,
         self_ns,
+        pmu_mode,
+        pmu,
     };
     LOCAL_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -193,12 +416,293 @@ pub fn record(
     });
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct PmuBucket {
+    calls: u64,
+    cu: u64,
+    c: [u64; 5],
+}
+
+impl PmuBucket {
+    #[inline(always)]
+    fn add(&mut self, cu: u64, v: [u64; 5]) {
+        self.calls += 1;
+        self.cu += cu;
+        for i in 0..5 {
+            self.c[i] = self.c[i].saturating_add(v[i]);
+        }
+    }
+
+    #[inline(always)]
+    fn add_bucket(&mut self, other: &PmuBucket) {
+        self.calls += other.calls;
+        self.cu += other.cu;
+        for i in 0..5 {
+            self.c[i] = self.c[i].saturating_add(other.c[i]);
+        }
+    }
+
+    fn per_1k_cu(&self, idx: usize) -> f64 {
+        if self.cu == 0 {
+            0.0
+        } else {
+            (self.c[idx] as f64) * 1000.0 / (self.cu as f64)
+        }
+    }
+
+    fn ipc(&self) -> f64 {
+        if self.c[0] == 0 {
+            0.0
+        } else {
+            (self.c[1] as f64) / (self.c[0] as f64)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProgramPmuStats {
+    all_arms: [PmuBucket; 3],
+    t1_ready_arms: [PmuBucket; 3],
+    t2_ready_arms: [PmuBucket; 3],
+    t2_pure_hits: PmuBucket,
+}
+
+#[derive(Default)]
+struct PmuAgg {
+    events: u64,
+    programs: HashMap<Pubkey, ProgramPmuStats>,
+}
+
+impl PmuAgg {
+    fn ingest_ev(&mut self, ev: &SampleEvent) {
+        self.events += 1;
+        let p = self.programs.entry(ev.program_id).or_default();
+        if ev.ab_target <= 2 {
+            let arm = ev.ab_target as usize;
+            p.all_arms[arm].add(ev.cu, ev.pmu);
+            if ev.t1_ready {
+                p.t1_ready_arms[arm].add(ev.cu, ev.pmu);
+            }
+            if ev.t2_ready {
+                p.t2_ready_arms[arm].add(ev.cu, ev.pmu);
+                if arm == 2 && ev.actual_tier == TIER_T2_PEREGRINE {
+                    p.t2_pure_hits.add(ev.cu, ev.pmu);
+                }
+            }
+        }
+    }
+
+    fn write_report(&self, out_dir: &PathBuf, mode: u8, elapsed_s: f64, unix_ts: u64) {
+        if self.events == 0 {
+            return;
+        }
+        let (tag, names): (&str, [&str; 5]) = match mode {
+            PMU_CORE => ("core", ["cycles", "insns", "branches", "br_misses", "l1i_misses"]),
+            PMU_MEM => ("mem", ["cycles", "insns", "l1d_misses", "itlb_misses", "dtlb_misses"]),
+            _ => return,
+        };
+
+        let mut whole = [PmuBucket::default(); 3];
+        let mut promoted_t1 = [PmuBucket::default(); 3];
+        let mut promoted_t2 = [PmuBucket::default(); 3];
+        let mut promoted_t2_hits = PmuBucket::default();
+
+        for p in self.programs.values() {
+            for i in 0..3 {
+                whole[i].add_bucket(&p.all_arms[i]);
+                promoted_t1[i].add_bucket(&p.t1_ready_arms[i]);
+                promoted_t2[i].add_bucket(&p.t2_ready_arms[i]);
+            }
+            promoted_t2_hits.add_bucket(&p.t2_pure_hits);
+        }
+
+        let mut txt = String::with_capacity(16384);
+        let _ = writeln!(
+            txt,
+            "======================================================================================================================"
+        );
+        let _ = writeln!(
+            txt,
+            "AVIARY LIVE MAINNET HARDWARE PMU ({}) | elapsed={:.1}s | unix={} | pmu_events={} | programs={}",
+            tag, elapsed_s, unix_ts, self.events, self.programs.len()
+        );
+        let _ = writeln!(
+            txt,
+            "Counters (user-only, self excl. CPI, 0% mux): {:?}",
+            names
+        );
+        let _ = writeln!(
+            txt,
+            "----------------------------------------------------------------------------------------------------------------------"
+        );
+        if mode == PMU_CORE {
+            let _ = writeln!(
+                txt,
+                "{:<26} {:>9} {:>8} {:>9} {:>9} {:>6} {:>8} {:>8} {:>7} {:>8}",
+                "COHORT / ARM", "CALLS", "M_CU", "CYC/kCU", "INSN/kCU", "IPC", "BR/kCU", "BMISP/k", "BMISP%", "L1I/kCU"
+            );
+        } else {
+            let _ = writeln!(
+                txt,
+                "{:<26} {:>9} {:>8} {:>9} {:>9} {:>6} {:>9} {:>9} {:>9}",
+                "COHORT / ARM", "CALLS", "M_CU", "CYC/kCU", "INSN/kCU", "IPC", "L1D/kCU", "iTLB/kCU", "dTLB/kCU"
+            );
+        }
+
+        let fmt_row = |out: &mut String, label: &str, b: &PmuBucket| {
+            if b.calls == 0 {
+                return;
+            }
+            if mode == PMU_CORE {
+                let bmisp_pct = if b.c[2] > 0 {
+                    (b.c[3] as f64) * 100.0 / (b.c[2] as f64)
+                } else {
+                    0.0
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<26} {:>9} {:>8.1} {:>9.1} {:>9.1} {:>6.2} {:>8.1} {:>8.2} {:>6.2}% {:>8.2}",
+                    label,
+                    b.calls,
+                    b.cu as f64 / 1e6,
+                    b.per_1k_cu(0),
+                    b.per_1k_cu(1),
+                    b.ipc(),
+                    b.per_1k_cu(2),
+                    b.per_1k_cu(3),
+                    bmisp_pct,
+                    b.per_1k_cu(4),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{:<26} {:>9} {:>8.1} {:>9.1} {:>9.1} {:>6.2} {:>9.2} {:>9.3} {:>9.3}",
+                    label,
+                    b.calls,
+                    b.cu as f64 / 1e6,
+                    b.per_1k_cu(0),
+                    b.per_1k_cu(1),
+                    b.ipc(),
+                    b.per_1k_cu(2),
+                    b.per_1k_cu(3),
+                    b.per_1k_cu(4),
+                );
+            }
+        };
+
+        for (label, arms) in [
+            ("WHOLE-CHAIN (all progs)", &whole),
+            ("PROMOTED T1+ (warm progs)", &promoted_t1),
+            ("PEREGRINE T2+ (T2 progs)", &promoted_t2),
+        ] {
+            let _ = writeln!(txt, "-- {} --", label);
+            fmt_row(&mut txt, "  Arm T0 (Parrot-opt)", &arms[0]);
+            fmt_row(&mut txt, "  Arm T1 (Condor)", &arms[1]);
+            fmt_row(&mut txt, "  Arm T2 (Peregrine)", &arms[2]);
+        }
+        fmt_row(&mut txt, "  Peregrine Pure T2 Hits", &promoted_t2_hits);
+
+        // Top 30 promoted programs by CU
+        let mut progs: Vec<(&Pubkey, &ProgramPmuStats, u64)> = self
+            .programs
+            .iter()
+            .filter_map(|(pk, st)| {
+                let tot = st.t1_ready_arms[0].cu + st.t1_ready_arms[1].cu + st.t1_ready_arms[2].cu;
+                if tot > 0 { Some((pk, st, tot)) } else { None }
+            })
+            .collect();
+        progs.sort_by(|a, b| b.2.cmp(&a.2));
+
+        let _ = writeln!(
+            txt,
+            "----------------------------------------------------------------------------------------------------------------------"
+        );
+        let _ = writeln!(txt, "TOP PROMOTED PROGRAMS PMU (warm T1+/T2+ arms, self excl. CPI):");
+        #[derive(Serialize)]
+        struct JsonPmuProg {
+            program_id: String,
+            t0: PmuBucket,
+            t1: PmuBucket,
+            t2: PmuBucket,
+            t2_pure_hits: PmuBucket,
+        }
+        let mut json_progs = Vec::new();
+        for (rank, (pk, st, _)) in progs.iter().take(50).enumerate() {
+            let pk_s = pk.to_string();
+            let short = &pk_s[..pk_s.len().min(12)];
+            let use_t2 = st.t2_ready_arms[0].calls > 0 && st.t2_ready_arms[2].calls > 0;
+            let (t0, t1, t2) = if use_t2 {
+                (&st.t2_ready_arms[0], &st.t2_ready_arms[1], &st.t2_ready_arms[2])
+            } else {
+                (&st.t1_ready_arms[0], &st.t1_ready_arms[1], &st.t1_ready_arms[2])
+            };
+            if rank < 20 {
+                fmt_row(&mut txt, &format!("{} [T0]", short), t0);
+                fmt_row(&mut txt, &format!("{} [T1]", short), t1);
+                fmt_row(&mut txt, &format!("{} [T2]", short), t2);
+            }
+            json_progs.push(JsonPmuProg {
+                program_id: pk_s,
+                t0: *t0,
+                t1: *t1,
+                t2: *t2,
+                t2_pure_hits: st.t2_pure_hits,
+            });
+        }
+        let _ = writeln!(
+            txt,
+            "======================================================================================================================"
+        );
+
+        let txt_tmp = out_dir.join(format!("pmu_{}_latest.txt.tmp", tag));
+        let txt_dst = out_dir.join(format!("pmu_{}_latest.txt", tag));
+        if fs::write(&txt_tmp, &txt).is_ok() {
+            let _ = fs::rename(&txt_tmp, &txt_dst);
+        }
+
+        #[derive(Serialize)]
+        struct JsonPmuReport<'a> {
+            mode: &'a str,
+            counters: [&'a str; 5],
+            elapsed_secs: f64,
+            unix_ts: u64,
+            pmu_events: u64,
+            whole: [PmuBucket; 3],
+            promoted_t1: [PmuBucket; 3],
+            promoted_t2: [PmuBucket; 3],
+            promoted_t2_hits: PmuBucket,
+            programs: Vec<JsonPmuProg>,
+        }
+        let rep = JsonPmuReport {
+            mode: tag,
+            counters: names,
+            elapsed_secs: elapsed_s,
+            unix_ts,
+            pmu_events: self.events,
+            whole,
+            promoted_t1,
+            promoted_t2,
+            promoted_t2_hits,
+            programs: json_progs,
+        };
+        if let Ok(js) = serde_json::to_string_pretty(&rep) {
+            let j_tmp = out_dir.join(format!("pmu_{}_latest.json.tmp", tag));
+            let j_dst = out_dir.join(format!("pmu_{}_latest.json", tag));
+            if fs::write(&j_tmp, &js).is_ok() {
+                let _ = fs::rename(&j_tmp, &j_dst);
+            }
+        }
+    }
+}
+
 struct Aggregator {
     started: Instant,
     programs: HashMap<Pubkey, ProgramAbStats>,
     discs: HashMap<ProgDiscKey, DiscAbStats>,
     total_events: u64,
     pgo_samples: u64,
+    pmu_core: PmuAgg,
+    pmu_mem: PmuAgg,
 }
 
 impl Aggregator {
@@ -209,16 +713,26 @@ impl Aggregator {
             discs: HashMap::new(),
             total_events: 0,
             pgo_samples: 0,
+            pmu_core: PmuAgg::default(),
+            pmu_mem: PmuAgg::default(),
         }
     }
 
     fn ingest(&mut self, batch: Vec<SampleEvent>) {
         for ev in batch {
-            self.total_events += 1;
             if ev.actual_tier == TIER_PGO_SAMPLE {
                 self.pgo_samples += 1;
                 continue;
             }
+            if ev.pmu_mode == PMU_CORE {
+                self.pmu_core.ingest_ev(&ev);
+                continue;
+            }
+            if ev.pmu_mode == PMU_MEM {
+                self.pmu_mem.ingest_ev(&ev);
+                continue;
+            }
+            self.total_events += 1;
             let p = self.programs.entry(ev.program_id).or_default();
             let actual_idx = (ev.actual_tier as usize).min(5);
             p.by_actual[actual_idx].add(ev.cu, ev.self_ns);
@@ -325,13 +839,14 @@ impl Aggregator {
         );
         let _ = writeln!(
             txt,
-            "Config: ab_mode={:?} ab_tiers={:?} ab_window={}s async={} threads={} max_t1={}",
+            "Config: ab_mode={:?} ab_tiers={:?} ab_window={}s async={} threads={} max_t1={} max_code_mb={}",
             cfg.ab_mode,
             cfg.ab_tiers,
             cfg.ab_window_secs,
             cfg.async_compile,
             cfg.compile_threads,
             cfg.max_t1_programs,
+            cfg.max_code_bytes / (1024 * 1024),
         );
         let t1_avg_ms = if pool.t1_ready > 0 {
             pool.t1_compile_ms_total as f64 / pool.t1_ready as f64
@@ -345,7 +860,7 @@ impl Aggregator {
         };
         let _ = writeln!(
             txt,
-            "Compiler Pool: T1(ready={} compiling={} queued={} failed={} avg={:.0}ms) | T2(ready={} compiling={} queued={} failed={} avg={:.0}ms) | pgo_samples={}",
+            "Compiler Pool: T1(ready={} compiling={} queued={} failed={} avg={:.0}ms) | T2(ready={} compiling={} queued={} failed={} avg={:.0}ms) | code={:.1}MB | pgo_samples={}",
             pool.t1_ready,
             pool.t1_compiling,
             pool.t1_queued,
@@ -356,6 +871,7 @@ impl Aggregator {
             pool.t2_queued,
             pool.t2_failed,
             t2_avg_ms,
+            pool.live_code_bytes as f64 / (1024.0 * 1024.0),
             self.pgo_samples,
         );
         let _ = writeln!(
@@ -622,6 +1138,9 @@ impl Aggregator {
                 let _ = fs::rename(&j_tmp, &j_dst);
             }
         }
+
+        self.pmu_core.write_report(out_dir, PMU_CORE, elapsed_s, unix_ts);
+        self.pmu_mem.write_report(out_dir, PMU_MEM, elapsed_s, unix_ts);
     }
 }
 
@@ -685,16 +1204,35 @@ struct JsonReport {
     matched_discs: Vec<JsonDiscRow>,
 }
 
+fn poll_pmu_control_file(out_dir: &PathBuf) {
+    let path = out_dir.join("pmu_mode");
+    if let Ok(s) = fs::read_to_string(&path) {
+        let desired = parse_pmu_mode_str(&s);
+        let prev = PMU_MODE.swap(desired, Ordering::Relaxed);
+        if prev != desired {
+            eprintln!("[AVIARY-AB] switched PMU mode: {} -> {}", prev, desired);
+        }
+    }
+}
+
 fn aggregator_loop(rx: mpsc::Receiver<Vec<SampleEvent>>, out_dir: PathBuf, flush_interval: Duration) {
     let mut agg = Aggregator::new();
     let mut last_flush = Instant::now();
+    let mut last_poll = Instant::now();
+    poll_pmu_control_file(&out_dir);
     loop {
-        let timeout = flush_interval.saturating_sub(last_flush.elapsed());
+        let poll_wait = Duration::from_secs(1);
+        let flush_rem = flush_interval.saturating_sub(last_flush.elapsed());
+        let timeout = flush_rem.min(poll_wait);
         match rx.recv_timeout(timeout) {
             Ok(batch) => {
                 agg.ingest(batch);
                 while let Ok(more) = rx.try_recv() {
                     agg.ingest(more);
+                }
+                if last_poll.elapsed() >= poll_wait {
+                    poll_pmu_control_file(&out_dir);
+                    last_poll = Instant::now();
                 }
                 if last_flush.elapsed() >= flush_interval {
                     agg.write_reports(&out_dir);
@@ -702,8 +1240,14 @@ fn aggregator_loop(rx: mpsc::Receiver<Vec<SampleEvent>>, out_dir: PathBuf, flush
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                agg.write_reports(&out_dir);
-                last_flush = Instant::now();
+                if last_poll.elapsed() >= poll_wait {
+                    poll_pmu_control_file(&out_dir);
+                    last_poll = Instant::now();
+                }
+                if last_flush.elapsed() >= flush_interval {
+                    agg.write_reports(&out_dir);
+                    last_flush = Instant::now();
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 agg.write_reports(&out_dir);
